@@ -1,0 +1,7 @@
+/target
+# Never commit secrets / local settings
+config.json
+*.env
+.env*
+screencast_token
+working_model

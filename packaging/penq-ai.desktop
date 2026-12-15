@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=penq-ai
+GenericName=AI helper on a call
+Comment=Talk to Gemini and share your screen so it can help you
+Exec=penq-ai
+Icon=penq-ai
+Terminal=false
+Categories=Utility;
+Keywords=help;gemini;assistant;ai;
+StartupWMClass=penq-ai
