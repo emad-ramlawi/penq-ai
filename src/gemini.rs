@@ -626,6 +626,17 @@ async fn screen_manager(shared: SharedRef, frames: LatestFrame) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut current: Option<Arc<AtomicBool>> = None;
     let mut want = true; // share once at the start of the call
+    let mut first = true;
+    // Debug aid: PENQ_DEBUG_RESHARE=<secs> presses "Share my screen" once after <secs>.
+    let debug_reshare = std::env::var("PENQ_DEBUG_RESHARE").ok().and_then(|v| v.parse::<u64>().ok());
+    if let Some(secs) = debug_reshare {
+        let s = shared.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            log::info!("debug: pressing Share my screen");
+            s.reshare.store(true, Ordering::Relaxed);
+        });
+    }
     while !shared.hung_up() {
         if want || shared.reshare.swap(false, Ordering::Relaxed) {
             want = false;
@@ -636,7 +647,11 @@ async fn screen_manager(shared: SharedRef, frames: LatestFrame) {
             shared.set_screen(ScreenState::Asking);
             let stop = Arc::new(AtomicBool::new(false));
             // Run the pop-up in its own task so a second press can cancel it.
-            let task = tokio::spawn(screen::start(shared.clone(), frames.clone(), stop.clone()));
+            // The automatic share at call start reuses the remembered screen;
+            // a button press always shows the pop-up so they can pick.
+            let use_remembered = first;
+            first = false;
+            let task = tokio::spawn(screen::start(shared.clone(), frames.clone(), stop.clone(), use_remembered));
             tokio::pin!(task);
             let res = loop {
                 tokio::select! {
@@ -777,6 +792,7 @@ mod net_tests {
         let mut cfg = Config { api_key: std::env::var("GEMINI_API_KEY").unwrap_or_else(|_| "invalid-key-for-test".into()), ..Default::default() };
         cfg.model = std::env::var("TEST_MODEL").unwrap_or_else(|_| crate::config::LIVE_MODELS[0].to_string());
         cfg.google_search = std::env::var("SEARCH").is_ok();
+        cfg.language = std::env::var("TEST_LANG").unwrap_or_default();
         let url = format!("{WS_URL}?key={}", cfg.api_key);
         let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.expect("connect");
         let (mut tx, mut rx) = ws.split();

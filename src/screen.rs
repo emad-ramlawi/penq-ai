@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::PersistMode;
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, StartCastOptions};
 use image::{RgbImage, imageops::FilterType};
 use pipewire as pw;
 use pw::{properties::properties, spa};
@@ -113,14 +113,19 @@ pub type LatestFrame = Arc<Mutex<Option<RawFrame>>>;
 
 /// Ask the desktop for screen access and start streaming frames into `sink`.
 /// Setting `stop` cancels a pending pop-up or ends the running share.
-pub async fn start(shared: SharedRef, sink: LatestFrame, stop: Arc<AtomicBool>) -> Result<()> {
-    let proxy = Screencast::new().await.context("screen-share portal not available")?;
+/// With `use_remembered`, a previously remembered screen is reused without a
+/// pop-up; otherwise the pop-up is always shown.
+pub async fn start(shared: SharedRef, sink: LatestFrame, stop: Arc<AtomicBool>, use_remembered: bool) -> Result<()> {
+    // Our own D-Bus connection, so we know the pop-up's request path and can close it.
+    let conn = ashpd::zbus::Connection::session().await.context("connecting to the desktop (D-Bus)")?;
+    let proxy = Screencast::with_connection(conn.clone()).await.context("screen-share portal not available")?;
 
     let cursor = match proxy.available_cursor_modes().await {
         Ok(m) if m.contains(CursorMode::EMBEDDED) => CursorMode::EMBEDDED,
         _ => CursorMode::HIDDEN,
     };
-    let token = config::load_restore_token();
+    let token = if use_remembered { config::load_restore_token() } else { None };
+    log::info!("asking the desktop for the screen (remembered choice: {})", token.is_some());
 
     let session = proxy.create_session(Default::default()).await.context("creating screen-share session")?;
     proxy
@@ -138,8 +143,10 @@ pub async fn start(shared: SharedRef, sink: LatestFrame, stop: Arc<AtomicBool>) 
 
     // Wait for the person to answer the pop-up, unless the share is cancelled
     // (e.g. they pressed "Share my screen" again because the pop-up got lost).
+    let start_opts = StartCastOptions::default();
+    let request_path = handle_token_of(&start_opts).and_then(|t| request_path(&conn, &t));
     let answer = {
-        let started = proxy.start(&session, None, Default::default());
+        let started = proxy.start(&session, None, start_opts);
         tokio::pin!(started);
         loop {
             tokio::select! {
@@ -153,7 +160,11 @@ pub async fn start(shared: SharedRef, sink: LatestFrame, stop: Arc<AtomicBool>) 
         }
     };
     let Some(answer) = answer else {
-        // Closing the session makes the desktop close its pop-up.
+        // Close the pop-up itself (Request.Close), then the session.
+        if let Some(path) = &request_path {
+            let r = close_request(&conn, path).await;
+            log::info!("screen pop-up cancelled; request close: {r:?}");
+        }
         let _ = session.close().await;
         bail!("cancelled");
     };
@@ -205,6 +216,34 @@ pub async fn start(shared: SharedRef, sink: LatestFrame, stop: Arc<AtomicBool>) 
         drop(proxy);
     });
 
+    Ok(())
+}
+
+/// The random `handle_token` ashpd put in the options; it names the request object.
+fn handle_token_of(opts: &StartCastOptions) -> Option<String> {
+    use ashpd::wire::{LE, OwnedVariant, serialized::Context, to_bytes};
+    let data = to_bytes(Context::new(LE, 0), opts).ok()?;
+    let (map, _): (std::collections::HashMap<String, OwnedVariant>, usize) = data.deserialize().ok()?;
+    let v = map.get("handle_token")?;
+    String::try_from(v.try_clone().ok()?).ok()
+}
+
+/// Object path of a portal request, per the xdg-desktop-portal spec.
+fn request_path(conn: &ashpd::zbus::Connection, token: &str) -> Option<String> {
+    let sender = conn.unique_name()?.trim_start_matches(':').replace('.', "_");
+    Some(format!("/org/freedesktop/portal/desktop/request/{sender}/{token}"))
+}
+
+/// org.freedesktop.portal.Request.Close: ends the pending pop-up.
+async fn close_request(conn: &ashpd::zbus::Connection, path: &str) -> Result<()> {
+    conn.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        path,
+        Some("org.freedesktop.portal.Request"),
+        "Close",
+        &(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -402,4 +441,15 @@ fn run_pipewire(node_id: u32, fd: OwnedFd, sink: LatestFrame, shared: SharedRef,
 
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_request_token() {
+        let t = handle_token_of(&StartCastOptions::default()).expect("token");
+        assert!(!t.is_empty());
+    }
 }
